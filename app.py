@@ -28,7 +28,7 @@ st.title("📊 Metacore MS")
 st.caption("Аналитическая платформа для управления запасами, дефицитом и прогнозированием")
 
 # ------------------------------------------------------------
-# 1. ПАРСИНГ ФАЙЛА
+# 1. ПАРСИНГ ФАЙЛА (общий для всех модулей)
 # ------------------------------------------------------------
 def parse_file(file):
     df_raw = pd.read_excel(file, header=None, dtype=str)
@@ -107,7 +107,7 @@ def get_price(product_name):
     return 0
 
 # ------------------------------------------------------------
-# 2. РАСЧЁТЫ
+# 2. РАСЧЁТЫ ДЛЯ УПРАВЛЕНИЯ ЗАПАСАМИ (ABC, оборачиваемость, матрица)
 # ------------------------------------------------------------
 def calculate_abc_xyz(df, period_days):
     results = []
@@ -160,12 +160,15 @@ def calculate_abc_xyz(df, period_days):
     df_agg['is_non_moving'] = df_agg['total_sales'] == 0
     return df_agg
 
-def build_order_matrix(df_agg, target_days=14):
+def build_order_matrix(df_agg, target_days):
     df_agg['to_order'] = np.ceil(np.maximum(df_agg['avg_daily'] * target_days - df_agg['last_stock'], 0))
     matrix = df_agg.pivot(index='product', columns='city', values='to_order').fillna(0)
     matrix['Итого'] = matrix.sum(axis=1)
     return matrix
 
+# ------------------------------------------------------------
+# 3. РАСЧЁТ ДЕФИЦИТА (по методу второй программы)
+# ------------------------------------------------------------
 def calculate_deficit(df):
     results = []
     for (city, product), group in df.groupby(['city', 'product']):
@@ -201,16 +204,22 @@ def calculate_deficit(df):
     by_city = df_deficit.groupby('city')['deficit'].sum().reset_index()
     lost_by_product = df_deficit.groupby('product')['lost_revenue'].sum().reset_index()
     lost_by_city = df_deficit.groupby('city')['lost_revenue'].sum().reset_index()
+    days_with_deficit = df_deficit[df_deficit['deficit'] > 0].groupby('product')['day'].nunique().reset_index()
+    days_with_deficit.columns = ['product', 'days_with_deficit']
     metrics = {
         'total_deficit': total_deficit,
         'total_lost_revenue': total_lost,
         'by_product': by_product,
         'by_city': by_city,
         'lost_by_product': lost_by_product,
-        'lost_by_city': lost_by_city
+        'lost_by_city': lost_by_city,
+        'days_with_deficit': days_with_deficit
     }
     return df_deficit, metrics
 
+# ------------------------------------------------------------
+# 4. ПРОГНОЗИРОВАНИЕ
+# ------------------------------------------------------------
 def forecast_sales(df, product, city, forecast_steps=7):
     data = df[(df['product'] == product) & (df['city'] == city)].sort_values('day')
     if len(data) < 5:
@@ -240,7 +249,7 @@ def predict_stockout(df, product, city, forecast_steps=7):
     return None
 
 # ------------------------------------------------------------
-# 3. ЭКСПОРТ В PDF (исправлено: передаём BytesIO напрямую)
+# 5. ЭКСПОРТ В PDF (исправлено)
 # ------------------------------------------------------------
 def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None):
     buffer = BytesIO()
@@ -251,6 +260,7 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
     story.append(Paragraph("Metacore MS — Аналитический отчёт", title_style))
     story.append(Spacer(1, 0.25*inch))
 
+    # ---- Часть 1: Управление запасами ----
     if df_agg is not None and not df_agg.empty:
         table_data = [["Товар", "Город", "Продажи", "Остаток", "ABC", "XYZ", "Рекомендация"]]
         for _, row in df_agg.head(20).iterrows():
@@ -270,7 +280,6 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
         story.append(t)
         story.append(Spacer(1, 0.3*inch))
 
-        # График продаж по городам
         fig = px.bar(df_agg.groupby('city')['total_sales'].sum().reset_index(),
                      x='city', y='total_sales', title="Продажи по городам")
         img_data = BytesIO()
@@ -279,16 +288,46 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
         story.append(Image(img_data, width=6*inch, height=3*inch))
         story.append(Spacer(1, 0.2*inch))
 
+    # ---- Часть 2: Дефицит ----
     if deficit_metrics:
         story.append(PageBreak())
-        story.append(Paragraph("Анализ дефицита", styles['Heading2']))
+        story.append(Paragraph("Анализ дефицита и упущенной прибыли", styles['Heading2']))
         story.append(Spacer(1, 0.2*inch))
-        fig2 = px.bar(deficit_metrics['by_city'], x='city', y='deficit', title="Дефицит по городам")
+
+        # График дефицита по городам
+        fig_city = px.bar(deficit_metrics['by_city'], x='city', y='deficit', title="Дефицит по городам")
         img_data2 = BytesIO()
-        fig2.write_image(img_data2, format='png', scale=2)
+        fig_city.write_image(img_data2, format='png', scale=2)
         img_data2.seek(0)
         story.append(Image(img_data2, width=6*inch, height=3*inch))
+        story.append(Spacer(1, 0.2*inch))
 
+        # График упущенной прибыли по городам
+        fig_lost = px.bar(deficit_metrics['lost_by_city'], x='city', y='lost_revenue', title="Упущенная прибыль по городам")
+        img_data3 = BytesIO()
+        fig_lost.write_image(img_data3, format='png', scale=2)
+        img_data3.seek(0)
+        story.append(Image(img_data3, width=6*inch, height=3*inch))
+        story.append(Spacer(1, 0.2*inch))
+
+        # Таблица топ-10 товаров по дефициту
+        top_products = deficit_metrics['by_product'].nlargest(10, 'deficit')
+        if not top_products.empty:
+            table_def = [["Товар", "Дефицит (шт)"]]
+            for _, row in top_products.iterrows():
+                table_def.append([row['product'], f"{row['deficit']:.0f}"])
+            t_def = Table(table_def, colWidths=[3*inch, 1.5*inch])
+            t_def.setStyle(TableStyle([
+                ('BACKGROUND', (0,0), (-1,0), colors.grey),
+                ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
+                ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+                ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0,0), (-1,0), 8),
+                ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
+            ]))
+            story.append(t_def)
+
+    # ---- Часть 3: Прогноз (если есть) ----
     if forecast_data:
         story.append(PageBreak())
         story.append(Paragraph("Прогноз спроса", styles['Heading2']))
@@ -299,12 +338,13 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
     return buffer
 
 # ------------------------------------------------------------
-# 4. ЭКСПОРТ В EXCEL
+# 6. ЭКСПОРТ В EXCEL
 # ------------------------------------------------------------
 def export_excel_dashboard(df_agg, matrix, deficit_df=None):
     buffer = BytesIO()
     workbook = xlsxwriter.Workbook(buffer)
     
+    # Лист ABC-XYZ
     if df_agg is not None and not df_agg.empty:
         ws1 = workbook.add_worksheet("ABC-XYZ")
         headers = ["Товар", "Город", "Продажи", "Остаток", "ABC", "XYZ", "Рекомендация", "Оборачиваемость"]
@@ -323,6 +363,7 @@ def export_excel_dashboard(df_agg, matrix, deficit_df=None):
                               {'type': 'cell', 'criteria': 'between', 'minimum': 0, 'maximum': 1,
                                'format': workbook.add_format({'bg_color': '#FFC7CE'})})
 
+    # Лист Матрица заказа
     if matrix is not None and not matrix.empty:
         ws2 = workbook.add_worksheet("Матрица заказа")
         cities = matrix.columns.tolist()
@@ -333,6 +374,7 @@ def export_excel_dashboard(df_agg, matrix, deficit_df=None):
             for c, city in enumerate(cities, start=1):
                 ws2.write(r, c, matrix.loc[product, city])
 
+    # Лист Дефицит
     if deficit_df is not None and not deficit_df.empty:
         ws3 = workbook.add_worksheet("Дефицит")
         headers_def = ["Город", "Товар", "День", "Дефицит", "Упущенная прибыль"]
@@ -350,7 +392,7 @@ def export_excel_dashboard(df_agg, matrix, deficit_df=None):
     return buffer
 
 # ------------------------------------------------------------
-# 5. ОСНОВНОЙ ИНТЕРФЕЙС
+# 7. ОСНОВНОЙ ИНТЕРФЕЙС
 # ------------------------------------------------------------
 uploaded_file = st.file_uploader("📂 Загрузите Excel-файл с данными", type=["xlsx"])
 
@@ -364,19 +406,16 @@ if uploaded_file:
         cities = sorted(df['city'].unique())
         selected_city = st.sidebar.selectbox("Выберите город для детального анализа", ["Все"] + cities)
 
-        # Поле для указания периода (количество дней в выгрузке)
+        # Период отчётности
         report_period_days = st.sidebar.number_input(
             "Количество дней в выгрузке",
-            min_value=1,
-            max_value=365,
-            value=30,
-            step=1,
+            min_value=1, max_value=365, value=30, step=1,
             help="Укажите, за сколько дней собраны данные в загруженном файле. Используется для расчёта среднедневных продаж."
         )
 
         tab1, tab2, tab3 = st.tabs(["📦 Управление запасами", "📉 Анализ дефицита", "🔮 Прогнозирование"])
 
-        # ---------- ВКЛАДКА 1 ----------
+        # ---------- ВКЛАДКА 1: УПРАВЛЕНИЕ ЗАПАСАМИ ----------
         with tab1:
             st.header("Управление запасами и ассортиментом")
             with st.spinner("Расчёт ABC-XYZ..."):
@@ -386,7 +425,6 @@ if uploaded_file:
                 else:
                     df_agg_city = df_agg
 
-                # Расширенный период до 90 дней
                 target_days = st.slider("Целевой период обеспечения (дней)", min_value=7, max_value=90, value=14, key="td1")
                 matrix = build_order_matrix(df_agg, target_days)
 
@@ -416,7 +454,7 @@ if uploaded_file:
                     excel_buffer = export_excel_dashboard(df_agg_city, matrix)
                     st.download_button("📊 Скачать Excel (запасы)", data=excel_buffer, file_name="dashboard_stock.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-        # ---------- ВКЛАДКА 2 ----------
+        # ---------- ВКЛАДКА 2: АНАЛИЗ ДЕФИЦИТА ----------
         with tab2:
             st.header("Анализ дефицита и упущенной прибыли")
             with st.spinner("Расчёт дефицита..."):
@@ -424,19 +462,140 @@ if uploaded_file:
                 if df_deficit is None:
                     st.warning("Нет данных для расчёта дефицита.")
                 else:
-                    col1, col2 = st.columns(2)
-                    col1.metric("Общий дефицит (шт)", f"{metrics['total_deficit']:,.0f}")
-                    col2.metric("Упущенная прибыль (руб.)", f"{metrics['total_lost_revenue']:,.2f}")
+                    # ---- Общие метрики ----
+                    total_def = metrics['total_deficit']
+                    total_lost = metrics['total_lost_revenue']
+                    total_days = df_deficit['day'].nunique()
+                    days_with_def = df_deficit[df_deficit['deficit'] > 0]['day'].nunique()
+                    n_products = df_deficit['product'].nunique()
+                    n_cities = df_deficit['city'].nunique()
 
-                    st.subheader("Дефицит по городам")
-                    fig_city = px.bar(metrics['by_city'], x='city', y='deficit', title="Дефицит по городам", color='deficit', color_continuous_scale='Reds')
+                    col1, col2, col3, col4, col5 = st.columns(5)
+                    col1.metric("Общий дефицит (шт)", f"{total_def:,.0f}")
+                    col2.metric("Упущенная прибыль (руб.)", f"{total_lost:,.2f}")
+                    col3.metric("Дней с дефицитом", f"{days_with_def} из {total_days}")
+                    col4.metric("Товаров с дефицитом", f"{n_products}")
+                    col5.metric("Городов", f"{n_cities}")
+
+                    # ---- Фильтры для графиков (из второй программы) ----
+                    st.sidebar.markdown("---")
+                    st.sidebar.subheader("Фильтры для дефицита")
+                    cities_def = sorted(df_deficit['city'].unique())
+                    products_def = sorted(df_deficit['product'].unique())
+                    selected_city_def = st.sidebar.selectbox("Город для детального анализа (дефицит)", ["Все"] + cities_def, key="city_def")
+                    selected_product_def = st.sidebar.selectbox("Товар для детального графика (дефицит)", ["Все"] + products_def, key="prod_def")
+                    top_n_heat = st.sidebar.slider("Количество товаров на тепловой карте", min_value=5, max_value=50, value=15, key="heat_slider")
+
+                    # ---- Графики ----
+                    st.subheader("🏙️ Дефицит по городам")
+                    fig_city = px.bar(metrics['by_city'], x='city', y='deficit',
+                                      title="Суммарный дефицит по городам (шт)",
+                                      labels={'city': 'Город', 'deficit': 'Дефицит (шт)'},
+                                      color='deficit', color_continuous_scale='Reds')
                     st.plotly_chart(fig_city, use_container_width=True)
 
-                    st.subheader("Дефицит по товарам (топ-10)")
-                    top_prod = metrics['by_product'].nlargest(10, 'deficit')
-                    fig_prod = px.bar(top_prod, x='deficit', y='product', orientation='h', title="Топ-10 товаров по дефициту", color='deficit', color_continuous_scale='Reds')
+                    st.subheader("💰 Упущенная прибыль по городам")
+                    fig_lost_city = px.bar(metrics['lost_by_city'], x='city', y='lost_revenue',
+                                           title="Упущенная прибыль по городам (руб.)",
+                                           labels={'city': 'Город', 'lost_revenue': 'Упущенная прибыль (руб.)'},
+                                           color='lost_revenue', color_continuous_scale='Reds')
+                    st.plotly_chart(fig_lost_city, use_container_width=True)
+
+                    st.subheader("📦 Дефицит по товарам (топ-10)")
+                    top_products = metrics['by_product'].nlargest(10, 'deficit')
+                    fig_prod = px.bar(top_products, x='deficit', y='product',
+                                      orientation='h',
+                                      title="Топ-10 товаров по дефициту (шт)",
+                                      labels={'deficit': 'Дефицит (шт)', 'product': 'Товар'},
+                                      color='deficit', color_continuous_scale='Reds')
+                    fig_prod.update_layout(yaxis={'categoryorder': 'total ascending'})
                     st.plotly_chart(fig_prod, use_container_width=True)
 
+                    st.subheader("📅 Количество дней с дефицитом по товарам")
+                    days_def = metrics['days_with_deficit'].nlargest(15, 'days_with_deficit')
+                    fig_days = px.bar(days_def, x='days_with_deficit', y='product',
+                                      orientation='h',
+                                      title="Топ-15 товаров по количеству дней с дефицитом",
+                                      labels={'days_with_deficit': 'Дней с дефицитом', 'product': 'Товар'},
+                                      color='days_with_deficit', color_continuous_scale='Oranges')
+                    fig_days.update_layout(yaxis={'categoryorder': 'total ascending'})
+                    st.plotly_chart(fig_days, use_container_width=True)
+
+                    st.subheader("🔥 Тепловая карта дефицита (товары × города)")
+                    heat_data = df_deficit.groupby(['product', 'city'])['deficit'].sum().reset_index()
+                    top_products_heat = heat_data.groupby('product')['deficit'].sum().nlargest(top_n_heat).index
+                    heat_data_filtered = heat_data[heat_data['product'].isin(top_products_heat)]
+                    if not heat_data_filtered.empty:
+                        pivot = heat_data_filtered.pivot(index='product', columns='city', values='deficit').fillna(0)
+                        fig_heat = px.imshow(pivot, text_auto=True, aspect="auto",
+                                             color_continuous_scale='Reds',
+                                             title=f"Дефицит по товарам (топ-{top_n_heat}) и городам (шт)")
+                        fig_heat.update_layout(height=600)
+                        st.plotly_chart(fig_heat, use_container_width=True)
+                    else:
+                        st.info("Недостаточно данных для тепловой карты.")
+
+                    st.subheader("📆 Дефицит по товарам в выбранном городе (по дням)")
+                    city_for_daily = st.selectbox("Выберите город для отображения дефицита по дням", cities_def, key="daily_city")
+                    df_city = df_deficit[df_deficit['city'] == city_for_daily]
+                    if not df_city.empty:
+                        pivot_daily = df_city.pivot(index='product', columns='day', values='deficit').fillna(0)
+                        products_with_deficit = pivot_daily.sum(axis=1)
+                        products_with_deficit = products_with_deficit[products_with_deficit > 0]
+                        if len(products_with_deficit) > 0:
+                            top_products_daily = products_with_deficit.nlargest(min(30, len(products_with_deficit))).index
+                            pivot_daily = pivot_daily.loc[top_products_daily]
+                        else:
+                            st.warning(f"В городе {city_for_daily} нет дефицита ни по одному товару.")
+                            pivot_daily = pd.DataFrame()
+                        if not pivot_daily.empty:
+                            pivot_daily['total'] = pivot_daily.sum(axis=1)
+                            pivot_daily = pivot_daily.sort_values('total', ascending=False).drop(columns='total')
+                            fig_daily_heat = px.imshow(pivot_daily, text_auto=True, aspect="auto",
+                                                       color_continuous_scale='Reds',
+                                                       title=f"Дефицит (шт) по дням – город {city_for_daily}",
+                                                       labels={'product': 'Товар', 'day': 'День месяца', 'color': 'Дефицит (шт)'})
+                            fig_daily_heat.update_layout(height=max(400, 30*len(pivot_daily)))
+                            st.plotly_chart(fig_daily_heat, use_container_width=True)
+                            non_zero = df_city[df_city['deficit'] > 0]
+                            if not non_zero.empty:
+                                st.subheader(f"📋 Дни с дефицитом в городе {city_for_daily}")
+                                st.dataframe(non_zero[['product', 'day', 'deficit']].sort_values(['product', 'day']))
+                        else:
+                            st.info("Нет данных для отображения тепловой карты по дням.")
+                    else:
+                        st.warning(f"Нет данных для города {city_for_daily}.")
+
+                    # ---- Детальный график по выбранному товару ----
+                    if selected_product_def != "Все":
+                        st.subheader(f"📉 Детальный график: {selected_product_def}")
+                        filtered = df_deficit[df_deficit['product'] == selected_product_def]
+                        if selected_city_def != "Все":
+                            filtered = filtered[filtered['city'] == selected_city_def]
+                            city_label = f" в городе {selected_city_def}"
+                        else:
+                            city_label = " (все города)"
+                        if not filtered.empty:
+                            daily = filtered.groupby('day').agg({
+                                'stock': 'sum',
+                                'deficit': 'sum',
+                                'sales': 'sum'
+                            }).reset_index()
+                            fig_det = go.Figure()
+                            fig_det.add_trace(go.Scatter(x=daily['day'], y=daily['stock'],
+                                                         mode='lines+markers', name='Остаток'))
+                            fig_det.add_trace(go.Scatter(x=daily['day'], y=daily['sales'],
+                                                         mode='lines+markers', name='Продажи'))
+                            fig_det.add_trace(go.Bar(x=daily['day'], y=daily['deficit'],
+                                                     name='Дефицит', marker_color='red'))
+                            fig_det.update_layout(title=f"Остатки, продажи и дефицит – {selected_product_def}{city_label}",
+                                                  xaxis_title='День месяца', yaxis_title='Количество (шт)')
+                            st.plotly_chart(fig_det, use_container_width=True)
+                            st.dataframe(daily)
+                        else:
+                            st.warning("Нет данных для выбранного товара и города.")
+
+                    # ---- Экспорт для дефицита ----
                     col_exp3, col_exp4 = st.columns(2)
                     with col_exp3:
                         pdf_buffer_def = generate_pdf_report(pd.DataFrame(), pd.DataFrame(), metrics)
@@ -445,7 +604,7 @@ if uploaded_file:
                         excel_buffer_def = export_excel_dashboard(pd.DataFrame(), pd.DataFrame(), df_deficit)
                         st.download_button("📊 Скачать Excel (дефицит)", data=excel_buffer_def, file_name="dashboard_deficit.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-        # ---------- ВКЛАДКА 3 ----------
+        # ---------- ВКЛАДКА 3: ПРОГНОЗИРОВАНИЕ ----------
         with tab3:
             st.header("Прогнозирование спроса")
             if selected_city == "Все":
