@@ -14,7 +14,6 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, Tabl
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from reportlab.lib.units import inch
-from reportlab.lib.utils import ImageReader
 
 warnings.filterwarnings('ignore')
 pio.kaleido.scope.default_format = "png"
@@ -241,15 +240,8 @@ def predict_stockout(df, product, city, forecast_steps=7):
     return None
 
 # ------------------------------------------------------------
-# 3. ЭКСПОРТ В PDF (исправлено: без временных файлов)
+# 3. ЭКСПОРТ В PDF (исправлено: передаём BytesIO напрямую)
 # ------------------------------------------------------------
-def plotly_to_image(fig):
-    """Сохраняет Plotly фигуру в BytesIO и возвращает ImageReader для reportlab"""
-    img_bytes = BytesIO()
-    fig.write_image(img_bytes, format='png', scale=2)
-    img_bytes.seek(0)
-    return ImageReader(img_bytes)
-
 def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None):
     buffer = BytesIO()
     doc = SimpleDocTemplate(buffer, pagesize=A4)
@@ -281,8 +273,10 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
         # График продаж по городам
         fig = px.bar(df_agg.groupby('city')['total_sales'].sum().reset_index(),
                      x='city', y='total_sales', title="Продажи по городам")
-        img_reader = plotly_to_image(fig)
-        story.append(Image(img_reader, width=6*inch, height=3*inch))
+        img_data = BytesIO()
+        fig.write_image(img_data, format='png', scale=2)
+        img_data.seek(0)
+        story.append(Image(img_data, width=6*inch, height=3*inch))
         story.append(Spacer(1, 0.2*inch))
 
     if deficit_metrics:
@@ -290,13 +284,15 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
         story.append(Paragraph("Анализ дефицита", styles['Heading2']))
         story.append(Spacer(1, 0.2*inch))
         fig2 = px.bar(deficit_metrics['by_city'], x='city', y='deficit', title="Дефицит по городам")
-        img_reader2 = plotly_to_image(fig2)
-        story.append(Image(img_reader2, width=6*inch, height=3*inch))
+        img_data2 = BytesIO()
+        fig2.write_image(img_data2, format='png', scale=2)
+        img_data2.seek(0)
+        story.append(Image(img_data2, width=6*inch, height=3*inch))
 
     if forecast_data:
         story.append(PageBreak())
         story.append(Paragraph("Прогноз спроса", styles['Heading2']))
-        # можно добавить график прогноза, если передан
+        # здесь можно добавить график прогноза, если передан
 
     doc.build(story)
     buffer.seek(0)
@@ -390,7 +386,8 @@ if uploaded_file:
                 else:
                     df_agg_city = df_agg
 
-                target_days = st.slider("Целевой период обеспечения (дней)", min_value=7, max_value=30, value=14, key="td1")
+                # Расширенный период до 90 дней
+                target_days = st.slider("Целевой период обеспечения (дней)", min_value=7, max_value=90, value=14, key="td1")
                 matrix = build_order_matrix(df_agg, target_days)
 
                 st.subheader("Анализ по товарам")
