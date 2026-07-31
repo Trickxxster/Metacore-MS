@@ -7,8 +7,6 @@ import plotly.io as pio
 from io import BytesIO
 import re
 import warnings
-import tempfile
-import os
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 import xlsxwriter
 from reportlab.lib.pagesizes import A4
@@ -16,6 +14,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, Tabl
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
 from reportlab.lib.units import inch
+from reportlab.lib.utils import ImageReader
 
 warnings.filterwarnings('ignore')
 pio.kaleido.scope.default_format = "png"
@@ -111,12 +110,12 @@ def get_price(product_name):
 # ------------------------------------------------------------
 # 2. РАСЧЁТЫ
 # ------------------------------------------------------------
-def calculate_abc_xyz(df):
+def calculate_abc_xyz(df, period_days):
     results = []
     for (city, product), group in df.groupby(['city', 'product']):
         total_sales = group['sales'].sum()
         last_stock = group.iloc[-1]['stock']
-        avg_daily = total_sales / group['day'].nunique() if group['day'].nunique() > 0 else 0
+        avg_daily = total_sales / period_days if period_days > 0 else 0
         price = group.iloc[0]['price']
         if len(group) > 1:
             cv = group['sales'].std() / group['sales'].mean() * 100 if group['sales'].mean() > 0 else 0
@@ -242,10 +241,14 @@ def predict_stockout(df, product, city, forecast_steps=7):
     return None
 
 # ------------------------------------------------------------
-# 3. ЭКСПОРТ В PDF (BytesIO)
+# 3. ЭКСПОРТ В PDF (исправлено: без временных файлов)
 # ------------------------------------------------------------
-def save_plotly_fig(fig, filename):
-    fig.write_image(filename, scale=2)
+def plotly_to_image(fig):
+    """Сохраняет Plotly фигуру в BytesIO и возвращает ImageReader для reportlab"""
+    img_bytes = BytesIO()
+    fig.write_image(img_bytes, format='png', scale=2)
+    img_bytes.seek(0)
+    return ImageReader(img_bytes)
 
 def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None):
     buffer = BytesIO()
@@ -275,35 +278,32 @@ def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None
         story.append(t)
         story.append(Spacer(1, 0.3*inch))
 
+        # График продаж по городам
         fig = px.bar(df_agg.groupby('city')['total_sales'].sum().reset_index(),
                      x='city', y='total_sales', title="Продажи по городам")
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
-            tmp_path = tmp.name
-        save_plotly_fig(fig, tmp_path)
-        story.append(Image(tmp_path, width=6*inch, height=3*inch))
-        os.unlink(tmp_path)
+        img_reader = plotly_to_image(fig)
+        story.append(Image(img_reader, width=6*inch, height=3*inch))
+        story.append(Spacer(1, 0.2*inch))
 
     if deficit_metrics:
         story.append(PageBreak())
         story.append(Paragraph("Анализ дефицита", styles['Heading2']))
         story.append(Spacer(1, 0.2*inch))
         fig2 = px.bar(deficit_metrics['by_city'], x='city', y='deficit', title="Дефицит по городам")
-        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp2:
-            tmp2_path = tmp2.name
-        save_plotly_fig(fig2, tmp2_path)
-        story.append(Image(tmp2_path, width=6*inch, height=3*inch))
-        os.unlink(tmp2_path)
+        img_reader2 = plotly_to_image(fig2)
+        story.append(Image(img_reader2, width=6*inch, height=3*inch))
 
     if forecast_data:
         story.append(PageBreak())
         story.append(Paragraph("Прогноз спроса", styles['Heading2']))
+        # можно добавить график прогноза, если передан
 
     doc.build(story)
     buffer.seek(0)
     return buffer
 
 # ------------------------------------------------------------
-# 4. ЭКСПОРТ В EXCEL (BytesIO)
+# 4. ЭКСПОРТ В EXCEL
 # ------------------------------------------------------------
 def export_excel_dashboard(df_agg, matrix, deficit_df=None):
     buffer = BytesIO()
@@ -364,9 +364,19 @@ if uploaded_file:
     if df is not None:
         st.success(f"✅ Данные загружены. {len(df)} записей, городов: {df['city'].nunique()}, товаров: {df['product'].nunique()}")
 
-        st.sidebar.header("🔍 Фильтры")
+        st.sidebar.header("🔍 Фильтры и настройки")
         cities = sorted(df['city'].unique())
         selected_city = st.sidebar.selectbox("Выберите город для детального анализа", ["Все"] + cities)
+
+        # Поле для указания периода (количество дней в выгрузке)
+        report_period_days = st.sidebar.number_input(
+            "Количество дней в выгрузке",
+            min_value=1,
+            max_value=365,
+            value=30,
+            step=1,
+            help="Укажите, за сколько дней собраны данные в загруженном файле. Используется для расчёта среднедневных продаж."
+        )
 
         tab1, tab2, tab3 = st.tabs(["📦 Управление запасами", "📉 Анализ дефицита", "🔮 Прогнозирование"])
 
@@ -374,7 +384,7 @@ if uploaded_file:
         with tab1:
             st.header("Управление запасами и ассортиментом")
             with st.spinner("Расчёт ABC-XYZ..."):
-                df_agg = calculate_abc_xyz(df)
+                df_agg = calculate_abc_xyz(df, report_period_days)
                 if selected_city != "Все":
                     df_agg_city = df_agg[df_agg['city'] == selected_city]
                 else:
