@@ -1,0 +1,475 @@
+import streamlit as st
+import pandas as pd
+import numpy as np
+import plotly.express as px
+import plotly.graph_objects as go
+import plotly.io as pio
+from io import BytesIO
+import re
+import warnings
+import tempfile
+import os
+from statsmodels.tsa.holtwinters import ExponentialSmoothing
+import xlsxwriter
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, Table, TableStyle, PageBreak
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib import colors
+from reportlab.lib.units import inch
+
+warnings.filterwarnings('ignore')
+pio.kaleido.scope.default_format = "png"
+
+st.set_page_config(
+    page_title="Metacore MS — Аналитическая платформа",
+    page_icon="📊",
+    layout="wide"
+)
+
+st.title("📊 Metacore MS")
+st.caption("Аналитическая платформа для управления запасами, дефицитом и прогнозированием")
+
+# ------------------------------------------------------------
+# 1. ПАРСИНГ ФАЙЛА
+# ------------------------------------------------------------
+def parse_file(file):
+    df_raw = pd.read_excel(file, header=None, dtype=str)
+    df_raw = df_raw.fillna('')
+    start_indices = df_raw[df_raw[0].str.contains('Номенклатура', na=False)].index.tolist()
+    if not start_indices:
+        st.error("Не найдены блоки с 'Номенклатура'. Проверьте структуру.")
+        return None
+    end_indices = start_indices[1:] + [len(df_raw)]
+    records = []
+    for day_idx, (start, end) in enumerate(zip(start_indices, end_indices), start=1):
+        header_row = df_raw.iloc[start]
+        cities = {}
+        for col_idx, val in header_row.items():
+            val_str = str(val).strip()
+            if 'LikeStore' in val_str or 'Like' in val_str:
+                cities[val_str] = col_idx
+        if not cities:
+            continue
+        data_rows = df_raw.iloc[start+2:end]
+        data_rows = data_rows[~data_rows[0].str.contains('Итого', na=False)]
+        for _, row in data_rows.iterrows():
+            product_name = str(row[0]).strip()
+            product_char = str(row[1]).strip()
+            product = f"{product_name} | {product_char}" if product_char else product_name
+            price = get_price(product)
+            for city, col_start in cities.items():
+                if col_start + 9 >= len(row):
+                    continue
+                sales_val = row[col_start + 1]
+                stock_val = row[col_start + 5]
+                try:
+                    sales = float(sales_val) if sales_val not in ['', None] else 0.0
+                except:
+                    sales = 0.0
+                try:
+                    stock = float(stock_val) if stock_val not in ['', None] else 0.0
+                except:
+                    stock = 0.0
+                records.append({
+                    'day': day_idx,
+                    'city': city,
+                    'product': product,
+                    'sales': sales,
+                    'stock': stock,
+                    'price': price
+                })
+    if not records:
+        st.error("Не удалось извлечь данные.")
+        return None
+    df = pd.DataFrame(records)
+    df['sales'] = df['sales'].astype(float)
+    df['stock'] = df['stock'].astype(float)
+    df['price'] = df['price'].astype(float)
+    return df
+
+def get_price(product_name):
+    product_lower = product_name.lower()
+    if 'eligant' in product_lower:
+        return 2490
+    if 'urban' in product_lower:
+        return 2990
+    if 'clair' in product_lower:
+        return 2990
+    if 'balance' in product_lower:
+        return 3490
+    if 'pulse' in product_lower:
+        return 4490
+    if 'powerbank' in product_lower:
+        if '10 000' in product_lower or '10000' in product_lower:
+            return 5990
+        elif '5 000' in product_lower or '5000' in product_lower:
+            return 4490
+        else:
+            return 5490
+    return 0
+
+# ------------------------------------------------------------
+# 2. РАСЧЁТЫ
+# ------------------------------------------------------------
+def calculate_abc_xyz(df):
+    results = []
+    for (city, product), group in df.groupby(['city', 'product']):
+        total_sales = group['sales'].sum()
+        last_stock = group.iloc[-1]['stock']
+        avg_daily = total_sales / group['day'].nunique() if group['day'].nunique() > 0 else 0
+        price = group.iloc[0]['price']
+        if len(group) > 1:
+            cv = group['sales'].std() / group['sales'].mean() * 100 if group['sales'].mean() > 0 else 0
+        else:
+            cv = 0
+        if cv < 10:
+            xyz = 'X'
+        elif cv <= 25:
+            xyz = 'Y'
+        else:
+            xyz = 'Z'
+        turnover = total_sales / last_stock if last_stock > 0 else float('inf')
+        results.append({
+            'city': city,
+            'product': product,
+            'total_sales': total_sales,
+            'last_stock': last_stock,
+            'avg_daily': avg_daily,
+            'cv': cv,
+            'xyz': xyz,
+            'turnover': turnover,
+            'price': price
+        })
+    df_agg = pd.DataFrame(results)
+    abc_list = []
+    for city in df_agg['city'].unique():
+        city_df = df_agg[df_agg['city'] == city].sort_values('total_sales', ascending=False)
+        total_sales_city = city_df['total_sales'].sum()
+        cum_sales = 0
+        for idx, row in city_df.iterrows():
+            cum_sales += row['total_sales']
+            cum_perc = cum_sales / total_sales_city if total_sales_city > 0 else 0
+            if cum_perc <= 0.8:
+                abc = 'A'
+            elif cum_perc <= 0.95:
+                abc = 'B'
+            else:
+                abc = 'C'
+            abc_list.append({'city': row['city'], 'product': row['product'], 'abc': abc})
+    df_abc = pd.DataFrame(abc_list)
+    df_agg = df_agg.merge(df_abc, on=['city', 'product'], how='left')
+    df_agg['abc_xyz'] = df_agg['abc'] + df_agg['xyz']
+    df_agg['is_non_moving'] = df_agg['total_sales'] == 0
+    return df_agg
+
+def build_order_matrix(df_agg, target_days=14):
+    df_agg['to_order'] = np.ceil(np.maximum(df_agg['avg_daily'] * target_days - df_agg['last_stock'], 0))
+    matrix = df_agg.pivot(index='product', columns='city', values='to_order').fillna(0)
+    matrix['Итого'] = matrix.sum(axis=1)
+    return matrix
+
+def calculate_deficit(df):
+    results = []
+    for (city, product), group in df.groupby(['city', 'product']):
+        available = group[group['stock'] > 0]
+        if len(available) == 0:
+            continue
+        avg_demand = available['sales'].mean()
+        if avg_demand <= 0:
+            continue
+        price = group.iloc[0]['price']
+        for _, row in group.iterrows():
+            day = row['day']
+            stock = row['stock']
+            deficit = avg_demand if stock == 0 else 0.0
+            lost_revenue = deficit * price
+            results.append({
+                'city': city,
+                'product': product,
+                'day': day,
+                'sales': row['sales'],
+                'stock': stock,
+                'avg_demand': avg_demand,
+                'deficit': deficit,
+                'price': price,
+                'lost_revenue': lost_revenue
+            })
+    df_deficit = pd.DataFrame(results)
+    if df_deficit.empty:
+        return None, None
+    total_deficit = df_deficit['deficit'].sum()
+    total_lost = df_deficit['lost_revenue'].sum()
+    by_product = df_deficit.groupby('product')['deficit'].sum().reset_index()
+    by_city = df_deficit.groupby('city')['deficit'].sum().reset_index()
+    lost_by_product = df_deficit.groupby('product')['lost_revenue'].sum().reset_index()
+    lost_by_city = df_deficit.groupby('city')['lost_revenue'].sum().reset_index()
+    metrics = {
+        'total_deficit': total_deficit,
+        'total_lost_revenue': total_lost,
+        'by_product': by_product,
+        'by_city': by_city,
+        'lost_by_product': lost_by_product,
+        'lost_by_city': lost_by_city
+    }
+    return df_deficit, metrics
+
+def forecast_sales(df, product, city, forecast_steps=7):
+    data = df[(df['product'] == product) & (df['city'] == city)].sort_values('day')
+    if len(data) < 5:
+        return None
+    ts = data.set_index('day')['sales']
+    try:
+        model = ExponentialSmoothing(ts, trend=None, seasonal=None, initialization_method="estimated")
+        fit = model.fit()
+        forecast = fit.forecast(forecast_steps)
+        return forecast
+    except:
+        return None
+
+def predict_stockout(df, product, city, forecast_steps=7):
+    data = df[(df['product'] == product) & (df['city'] == city)].sort_values('day')
+    if len(data) < 5:
+        return None
+    last_stock = data.iloc[-1]['stock']
+    forecast = forecast_sales(df, product, city, forecast_steps)
+    if forecast is None:
+        return None
+    cum_sales = 0
+    for i, sales in enumerate(forecast):
+        cum_sales += sales
+        if cum_sales >= last_stock:
+            return i+1
+    return None
+
+# ------------------------------------------------------------
+# 3. ЭКСПОРТ В PDF (BytesIO)
+# ------------------------------------------------------------
+def save_plotly_fig(fig, filename):
+    fig.write_image(filename, scale=2)
+
+def generate_pdf_report(df_agg, matrix, deficit_metrics=None, forecast_data=None):
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4)
+    styles = getSampleStyleSheet()
+    story = []
+    title_style = ParagraphStyle('Title', parent=styles['Heading1'], fontSize=24, alignment=1, spaceAfter=12)
+    story.append(Paragraph("Metacore MS — Аналитический отчёт", title_style))
+    story.append(Spacer(1, 0.25*inch))
+
+    if df_agg is not None and not df_agg.empty:
+        table_data = [["Товар", "Город", "Продажи", "Остаток", "ABC", "XYZ", "Рекомендация"]]
+        for _, row in df_agg.head(20).iterrows():
+            table_data.append([
+                row['product'], row['city'], f"{row['total_sales']:.0f}",
+                f"{row['last_stock']:.0f}", row['abc'], row['xyz'], row['abc_xyz']
+            ])
+        t = Table(table_data, colWidths=[1.2*inch, 0.8*inch, 0.6*inch, 0.6*inch, 0.5*inch, 0.5*inch, 0.8*inch])
+        t.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,0), colors.grey),
+            ('TEXTCOLOR', (0,0), (-1,0), colors.whitesmoke),
+            ('ALIGN', (0,0), (-1,-1), 'CENTER'),
+            ('FONTNAME', (0,0), (-1,0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0,0), (-1,0), 8),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.grey),
+        ]))
+        story.append(t)
+        story.append(Spacer(1, 0.3*inch))
+
+        fig = px.bar(df_agg.groupby('city')['total_sales'].sum().reset_index(),
+                     x='city', y='total_sales', title="Продажи по городам")
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp:
+            tmp_path = tmp.name
+        save_plotly_fig(fig, tmp_path)
+        story.append(Image(tmp_path, width=6*inch, height=3*inch))
+        os.unlink(tmp_path)
+
+    if deficit_metrics:
+        story.append(PageBreak())
+        story.append(Paragraph("Анализ дефицита", styles['Heading2']))
+        story.append(Spacer(1, 0.2*inch))
+        fig2 = px.bar(deficit_metrics['by_city'], x='city', y='deficit', title="Дефицит по городам")
+        with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp2:
+            tmp2_path = tmp2.name
+        save_plotly_fig(fig2, tmp2_path)
+        story.append(Image(tmp2_path, width=6*inch, height=3*inch))
+        os.unlink(tmp2_path)
+
+    if forecast_data:
+        story.append(PageBreak())
+        story.append(Paragraph("Прогноз спроса", styles['Heading2']))
+
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
+# ------------------------------------------------------------
+# 4. ЭКСПОРТ В EXCEL (BytesIO)
+# ------------------------------------------------------------
+def export_excel_dashboard(df_agg, matrix, deficit_df=None):
+    buffer = BytesIO()
+    workbook = xlsxwriter.Workbook(buffer)
+    
+    if df_agg is not None and not df_agg.empty:
+        ws1 = workbook.add_worksheet("ABC-XYZ")
+        headers = ["Товар", "Город", "Продажи", "Остаток", "ABC", "XYZ", "Рекомендация", "Оборачиваемость"]
+        for col, h in enumerate(headers):
+            ws1.write(0, col, h)
+        for r, (_, row) in enumerate(df_agg.iterrows(), start=1):
+            ws1.write(r, 0, row['product'])
+            ws1.write(r, 1, row['city'])
+            ws1.write(r, 2, row['total_sales'])
+            ws1.write(r, 3, row['last_stock'])
+            ws1.write(r, 4, row['abc'])
+            ws1.write(r, 5, row['xyz'])
+            ws1.write(r, 6, row['abc_xyz'])
+            ws1.write(r, 7, row['turnover'] if row['turnover'] != float('inf') else "∞")
+        ws1.conditional_format('H2:H{0}'.format(len(df_agg)+1),
+                              {'type': 'cell', 'criteria': 'between', 'minimum': 0, 'maximum': 1,
+                               'format': workbook.add_format({'bg_color': '#FFC7CE'})})
+
+    if matrix is not None and not matrix.empty:
+        ws2 = workbook.add_worksheet("Матрица заказа")
+        cities = matrix.columns.tolist()
+        for c, city in enumerate(cities, start=1):
+            ws2.write(0, c, city)
+        for r, product in enumerate(matrix.index, start=1):
+            ws2.write(r, 0, product)
+            for c, city in enumerate(cities, start=1):
+                ws2.write(r, c, matrix.loc[product, city])
+
+    if deficit_df is not None and not deficit_df.empty:
+        ws3 = workbook.add_worksheet("Дефицит")
+        headers_def = ["Город", "Товар", "День", "Дефицит", "Упущенная прибыль"]
+        for col, h in enumerate(headers_def):
+            ws3.write(0, col, h)
+        for r, (_, row) in enumerate(deficit_df.iterrows(), start=1):
+            ws3.write(r, 0, row['city'])
+            ws3.write(r, 1, row['product'])
+            ws3.write(r, 2, row['day'])
+            ws3.write(r, 3, row['deficit'])
+            ws3.write(r, 4, row['lost_revenue'])
+
+    workbook.close()
+    buffer.seek(0)
+    return buffer
+
+# ------------------------------------------------------------
+# 5. ОСНОВНОЙ ИНТЕРФЕЙС
+# ------------------------------------------------------------
+uploaded_file = st.file_uploader("📂 Загрузите Excel-файл с данными", type=["xlsx"])
+
+if uploaded_file:
+    with st.spinner("Загрузка и парсинг данных..."):
+        df = parse_file(uploaded_file)
+    if df is not None:
+        st.success(f"✅ Данные загружены. {len(df)} записей, городов: {df['city'].nunique()}, товаров: {df['product'].nunique()}")
+
+        st.sidebar.header("🔍 Фильтры")
+        cities = sorted(df['city'].unique())
+        selected_city = st.sidebar.selectbox("Выберите город для детального анализа", ["Все"] + cities)
+
+        tab1, tab2, tab3 = st.tabs(["📦 Управление запасами", "📉 Анализ дефицита", "🔮 Прогнозирование"])
+
+        # ---------- ВКЛАДКА 1 ----------
+        with tab1:
+            st.header("Управление запасами и ассортиментом")
+            with st.spinner("Расчёт ABC-XYZ..."):
+                df_agg = calculate_abc_xyz(df)
+                if selected_city != "Все":
+                    df_agg_city = df_agg[df_agg['city'] == selected_city]
+                else:
+                    df_agg_city = df_agg
+
+                target_days = st.slider("Целевой период обеспечения (дней)", min_value=7, max_value=30, value=14, key="td1")
+                matrix = build_order_matrix(df_agg, target_days)
+
+                st.subheader("Анализ по товарам")
+                st.dataframe(df_agg_city[['city','product','total_sales','last_stock','abc','xyz','abc_xyz','turnover','is_non_moving']], use_container_width=True)
+
+                col1, col2, col3 = st.columns(3)
+                total_products = len(df_agg_city)
+                non_moving = df_agg_city['is_non_moving'].sum()
+                col1.metric("Всего товаров", total_products)
+                col2.metric("Неликвид (%)", f"{non_moving/total_products*100:.1f}%" if total_products>0 else "0%")
+                col3.metric("Средняя оборач-ть", f"{df_agg_city['turnover'].mean():.2f}" if not df_agg_city.empty else "N/A")
+
+                st.subheader("Сводная матрица заказа")
+                st.dataframe(matrix, use_container_width=True)
+
+                if not matrix.empty:
+                    matrix_heat = matrix.drop(columns=['Итого'], errors='ignore')
+                    fig_heat = px.imshow(matrix_heat, text_auto=True, aspect="auto", color_continuous_scale='Reds', title="Тепловая карта заказа по городам")
+                    st.plotly_chart(fig_heat, use_container_width=True)
+
+                col_exp1, col_exp2 = st.columns(2)
+                with col_exp1:
+                    pdf_buffer = generate_pdf_report(df_agg_city, matrix)
+                    st.download_button("📄 Скачать PDF (запасы)", data=pdf_buffer, file_name="report_stock.pdf", mime="application/pdf")
+                with col_exp2:
+                    excel_buffer = export_excel_dashboard(df_agg_city, matrix)
+                    st.download_button("📊 Скачать Excel (запасы)", data=excel_buffer, file_name="dashboard_stock.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # ---------- ВКЛАДКА 2 ----------
+        with tab2:
+            st.header("Анализ дефицита и упущенной прибыли")
+            with st.spinner("Расчёт дефицита..."):
+                df_deficit, metrics = calculate_deficit(df)
+                if df_deficit is None:
+                    st.warning("Нет данных для расчёта дефицита.")
+                else:
+                    col1, col2 = st.columns(2)
+                    col1.metric("Общий дефицит (шт)", f"{metrics['total_deficit']:,.0f}")
+                    col2.metric("Упущенная прибыль (руб.)", f"{metrics['total_lost_revenue']:,.2f}")
+
+                    st.subheader("Дефицит по городам")
+                    fig_city = px.bar(metrics['by_city'], x='city', y='deficit', title="Дефицит по городам", color='deficit', color_continuous_scale='Reds')
+                    st.plotly_chart(fig_city, use_container_width=True)
+
+                    st.subheader("Дефицит по товарам (топ-10)")
+                    top_prod = metrics['by_product'].nlargest(10, 'deficit')
+                    fig_prod = px.bar(top_prod, x='deficit', y='product', orientation='h', title="Топ-10 товаров по дефициту", color='deficit', color_continuous_scale='Reds')
+                    st.plotly_chart(fig_prod, use_container_width=True)
+
+                    col_exp3, col_exp4 = st.columns(2)
+                    with col_exp3:
+                        pdf_buffer_def = generate_pdf_report(pd.DataFrame(), pd.DataFrame(), metrics)
+                        st.download_button("📄 Скачать PDF (дефицит)", data=pdf_buffer_def, file_name="report_deficit.pdf", mime="application/pdf")
+                    with col_exp4:
+                        excel_buffer_def = export_excel_dashboard(pd.DataFrame(), pd.DataFrame(), df_deficit)
+                        st.download_button("📊 Скачать Excel (дефицит)", data=excel_buffer_def, file_name="dashboard_deficit.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # ---------- ВКЛАДКА 3 ----------
+        with tab3:
+            st.header("Прогнозирование спроса")
+            if selected_city == "Все":
+                st.warning("Для прогноза выберите конкретный город в фильтре слева.")
+            else:
+                products_in_city = df[df['city'] == selected_city]['product'].unique()
+                if len(products_in_city) == 0:
+                    st.warning("Нет товаров для выбранного города.")
+                else:
+                    selected_product = st.selectbox("Выберите товар", products_in_city)
+                    if selected_product:
+                        forecast_steps = st.slider("Глубина прогноза (дней)", 3, 14, 7)
+                        forecast = forecast_sales(df, selected_product, selected_city, forecast_steps)
+                        if forecast is not None:
+                            data_hist = df[(df['product'] == selected_product) & (df['city'] == selected_city)].sort_values('day')
+                            fig_fore = go.Figure()
+                            fig_fore.add_trace(go.Scatter(x=data_hist['day'], y=data_hist['sales'], mode='lines+markers', name='История'))
+                            last_day = data_hist['day'].max()
+                            forecast_days = list(range(last_day+1, last_day+forecast_steps+1))
+                            fig_fore.add_trace(go.Scatter(x=forecast_days, y=forecast, mode='lines+markers', name='Прогноз', line=dict(color='red')))
+                            fig_fore.update_layout(title=f"Прогноз для {selected_product} в {selected_city}", xaxis_title='День', yaxis_title='Продажи, шт.')
+                            st.plotly_chart(fig_fore, use_container_width=True)
+
+                            stockout_day = predict_stockout(df, selected_product, selected_city, forecast_steps)
+                            if stockout_day is not None:
+                                st.info(f"📅 Товар закончится через {stockout_day} дней.")
+                            else:
+                                st.info("Не удалось определить дату исчерпания.")
+                        else:
+                            st.warning("Недостаточно данных для прогноза (нужно минимум 5 дней с продажами).")
+    else:
+        st.error("Ошибка парсинга файла.")
+else:
+    st.info("👈 Загрузите Excel-файл, чтобы начать.")
